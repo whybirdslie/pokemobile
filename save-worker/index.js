@@ -1,3 +1,5 @@
+import { cloudKeepsExisting } from "../src/save-counter.ts"
+
 const MAX_BYTES = 262144
 const PHRASE = /^[a-z]{3,12}(-[a-z]{3,12}){1,3}$/
 
@@ -39,7 +41,7 @@ export default {
           status: 204,
           headers: {
             "access-control-allow-methods": "GET, PUT, OPTIONS",
-            "access-control-allow-headers": "content-type, x-sha256",
+            "access-control-allow-headers": "content-type, x-sha256, x-force",
             "access-control-max-age": "86400",
           },
         }),
@@ -71,7 +73,7 @@ export default {
       }
       const digest = await crypto.subtle.digest("SHA-256", bytes)
       const sha256 = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("")
-      const existing = await env.SAVES.getWithMetadata(key)
+      const existing = await env.SAVES.getWithMetadata(key, { type: "arrayBuffer" })
       if (existing.metadata?.sha256 === sha256) {
         return withCors(
           new Response(null, {
@@ -83,6 +85,10 @@ export default {
           }),
           origin,
         )
+      }
+      const force = request.headers.get("x-force") === "1"
+      if (!force && existing.value && cloudKeepsExisting(new Uint8Array(existing.value), new Uint8Array(bytes))) {
+        return withCors(new Response("Cloud save is further along", { status: 409 }), origin)
       }
       const updatedAt = String(Date.now())
       await env.SAVES.put(key, bytes, { metadata: { sha256, updatedAt } })

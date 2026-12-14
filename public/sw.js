@@ -1,4 +1,4 @@
-const CACHE = "emerald-v23"
+const CACHE = "emerald-v25"
 const FILES = [
   "/",
   "/index.html",

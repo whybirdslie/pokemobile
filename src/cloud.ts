@@ -1,11 +1,20 @@
 import { store, type SaveMeta } from "./db"
 import { sha256 } from "./rom"
 
-export type SyncState = "local" | "synced" | "uploading" | "error"
+export type SyncState = "local" | "synced" | "uploading" | "error" | "ahead"
+
+export class CloudAheadError extends Error {
+  constructor() {
+    super("Cloud save is further along")
+    this.name = "CloudAheadError"
+  }
+}
 
 const saveUrl =
   (import.meta.env.VITE_SAVE_URL as string | undefined)?.replace(/\/$/, "") ||
   "https://pokemobile-saves.jeffreycheung2000.workers.dev"
+
+const UPLOAD_MS = 15000
 
 export function cloudConfigured() {
   return saveUrl.length > 0
@@ -17,7 +26,7 @@ function copyBytes(bytes: Uint8Array) {
   return copy
 }
 
-async function rememberSync(hash: string, updatedAt: number, language: SaveMeta["language"]) {
+export async function markSynced(hash: string, updatedAt: number, language: SaveMeta["language"]) {
   await store.setMeta({
     sha256: hash,
     base: hash,
@@ -27,27 +36,30 @@ async function rememberSync(hash: string, updatedAt: number, language: SaveMeta[
   })
 }
 
-export async function pushSram(bytes: Uint8Array) {
+export async function pushSram(bytes: Uint8Array, force = false) {
   const key = await store.phrase()
-  if (!saveUrl || !key) return
+  if (!saveUrl || !key) throw new Error("No save phrase")
   const hash = await sha256(bytes)
+  const headers: Record<string, string> = { "content-type": "application/octet-stream" }
+  if (force) headers["x-force"] = "1"
   const res = await fetch(`${saveUrl}/saves/${key}`, {
     method: "PUT",
-    headers: { "content-type": "application/octet-stream" },
+    headers,
     body: copyBytes(bytes),
+    signal: AbortSignal.timeout(UPLOAD_MS),
   })
+  if (res.status === 409) throw new CloudAheadError()
   if (!res.ok) throw new Error("Could not upload the save")
-  await rememberSync(
-    res.headers.get("x-sha256") || hash,
-    Number(res.headers.get("x-updated-at")) || Date.now(),
-    (await store.meta())?.language ?? "en",
-  )
+  return {
+    hash: res.headers.get("x-sha256") || hash,
+    updatedAt: Number(res.headers.get("x-updated-at")) || Date.now(),
+  }
 }
 
 export async function pullSram() {
   const key = await store.phrase()
   if (!saveUrl || !key) return null
-  const res = await fetch(`${saveUrl}/saves/${key}`)
+  const res = await fetch(`${saveUrl}/saves/${key}`, { signal: AbortSignal.timeout(UPLOAD_MS) })
   if (res.status === 404) return null
   if (!res.ok) throw new Error("Could not download the save")
   const bytes = new Uint8Array(await res.arrayBuffer())
@@ -75,26 +87,4 @@ export async function noteLocalSram(bytes: Uint8Array, language: SaveMeta["langu
     language,
   })
   return prev?.sha256 !== hash
-}
-
-export async function resolveSync(): Promise<SyncState> {
-  if (!saveUrl || !(await store.phrase())) return "local"
-  const meta = await store.meta()
-  const language = meta?.language ?? "en"
-  const local = await store.sram()
-  if (local && local.byteLength >= 64) {
-    const localBytes = new Uint8Array(local)
-    const localHash = await sha256(localBytes)
-    if (syncedBase(meta) === localHash) {
-      if (meta?.dirty) await rememberSync(localHash, meta.updatedAt, language)
-      return "synced"
-    }
-    await pushSram(localBytes)
-    return "synced"
-  }
-  const cloud = await pullSram()
-  if (!cloud) return "synced"
-  await store.setSram(cloud.bytes)
-  await rememberSync(cloud.sha256, cloud.updatedAt, language)
-  return "synced"
 }

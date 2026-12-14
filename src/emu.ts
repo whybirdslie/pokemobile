@@ -1,10 +1,13 @@
 import { applyUps } from "./ups"
-import type { Lang } from "./db"
+import { store, type Lang } from "./db"
+import { saveCounter } from "./save-counter"
 import { attachStick, type Directions } from "./stick"
 
 interface Fs {
   writeFile(path: string, data: Uint8Array): void
+  readFile?(path: string): Uint8Array
   analyzePath(path: string): { exists: boolean }
+  readdir?(path: string): string[]
   mkdir(path: string): void
 }
 
@@ -71,11 +74,90 @@ async function germanRom(rom: Uint8Array) {
 }
 
 function writeSram(fs: Fs) {
-  if (!pendingSram) return
-  const path = "/data/saves/emeraldpp.srm"
-  if (!fs.analyzePath("/data").exists) fs.mkdir("/data")
-  if (!fs.analyzePath("/data/saves").exists) fs.mkdir("/data/saves")
-  fs.writeFile(path, pendingSram)
+  void keepNewerSave(fs)
+}
+
+function copyBytes(bytes: Uint8Array) {
+  return new Uint8Array(bytes)
+}
+
+function sameBytes(left: Uint8Array, right: Uint8Array) {
+  if (left.byteLength !== right.byteLength) return false
+  for (let i = 0; i < left.byteLength; i++) if (left[i] !== right[i]) return false
+  return true
+}
+
+function readGameSaves(fs: Fs) {
+  if (!fs.readFile || !fs.readdir || !fs.analyzePath("/data/saves").exists) return []
+  const found: Uint8Array[] = []
+  for (const name of fs.readdir("/data/saves")) {
+    if (!name.endsWith(".srm") && !name.endsWith(".sav")) continue
+    try {
+      const file = fs.readFile(`/data/saves/${name}`)
+      if (file && file.byteLength >= 64) found.push(copyBytes(file))
+    } catch {
+      /* the file can disappear while the directory is read */
+    }
+  }
+  return found
+}
+
+function chooseSave(gameFiles: Uint8Array[], stored: Uint8Array | null) {
+  let best = stored && stored.byteLength >= 64 ? stored : null
+  let bestCounter = best ? saveCounter(best) : -1
+  for (const file of gameFiles) {
+    const counter = saveCounter(file)
+    const readable = counter >= 0
+    const bestReadable = bestCounter >= 0
+    if (!best) {
+      best = file
+      bestCounter = counter
+      continue
+    }
+    if (readable && (!bestReadable || counter > bestCounter)) {
+      best = file
+      bestCounter = counter
+      continue
+    }
+    if (!readable && !bestReadable && file.byteLength >= best.byteLength) best = file
+  }
+  return best
+}
+
+let markSaveReady = () => {}
+let saveReady = Promise.resolve()
+let adoptedSave: (bytes: Uint8Array) => Promise<void> = async () => {}
+
+export function whenSaveReady() {
+  return saveReady
+}
+
+export function onSaveAdopted(cb: (bytes: Uint8Array) => Promise<void>) {
+  adoptedSave = cb
+}
+
+async function keepNewerSave(fs: Fs) {
+  try {
+    if (!fs.analyzePath("/data").exists) fs.mkdir("/data")
+    if (!fs.analyzePath("/data/saves").exists) fs.mkdir("/data/saves")
+    const stored = pendingSram
+    const pin = await store.sramPin()
+    const gameFiles = readGameSaves(fs)
+    const chosen = pin && stored && stored.byteLength >= 64 ? stored : chooseSave(gameFiles, stored)
+    if (!chosen) return
+    const names = new Set(["emeraldpp.srm"])
+    if (fs.readdir && fs.analyzePath("/data/saves").exists) {
+      for (const name of fs.readdir("/data/saves")) {
+        if (name.endsWith(".srm") || name.endsWith(".sav")) names.add(name)
+      }
+    }
+    pendingSram = chosen
+    for (const name of names) fs.writeFile(`/data/saves/${name}`, chosen)
+    if (pin) await store.setSramPin(false)
+    if (!stored || !sameBytes(chosen, stored)) await adoptedSave(copyBytes(chosen))
+  } finally {
+    markSaveReady()
+  }
 }
 
 export async function prepareRoms(rom: Uint8Array) {
@@ -160,6 +242,10 @@ export function startPrepared(lang: Lang, sram: Uint8Array | null, gesture: Even
   })
   emu = player
   speed = 0
+  saveReady = new Promise((resolve) => {
+    markSaveReady = resolve
+  })
+  window.setTimeout(markSaveReady, 4000)
   player.on("saveDatabaseLoaded", (fs) => {
     writeSram(fs as Fs)
   })
@@ -192,10 +278,10 @@ export function startPrepared(lang: Lang, sram: Uint8Array | null, gesture: Even
   }
   window.setTimeout(() => {
     const mgr = player.gameManager
-    if (!mgr || !pendingSram) return
+    if (!mgr) return
     try {
       const savePath = mgr.getSaveFilePath()
-      if (savePath && savePath !== "/data/saves/emeraldpp.srm") {
+      if (savePath && savePath !== "/data/saves/emeraldpp.srm" && pendingSram) {
         mgr.FS.writeFile(savePath, pendingSram)
         mgr.loadSaveFiles()
       }
@@ -214,15 +300,6 @@ export function readSram() {
   } catch {
     return null
   }
-}
-
-export function installSram(bytes: Uint8Array) {
-  pendingSram = bytes
-  const mgr = emu?.gameManager
-  if (!mgr) return
-  const savePath = mgr.getSaveFilePath() || "/data/saves/emeraldpp.srm"
-  mgr.FS.writeFile(savePath, bytes)
-  mgr.loadSaveFiles()
 }
 
 function touchHardware() {

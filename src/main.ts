@@ -1,10 +1,11 @@
 import "./style.css"
-import { cloudConfigured, noteLocalSram, resolveSync, type SyncState } from "./cloud"
+import { CloudAheadError, cloudConfigured, markSynced, noteLocalSram, pullSram, pushSram } from "./cloud"
 import { store, type Lang } from "./db"
-import { prepareRoms, preloadEmulator, readSram, resumeAudio, startPrepared, toggleSpeed } from "./emu"
+import { onSaveAdopted, prepareRoms, preloadEmulator, readSram, resumeAudio, startPrepared, toggleSpeed, whenSaveReady } from "./emu"
 import { setStickEnabled } from "./stick"
 import { normalizePhrase, showPhrase, suggestPhrase } from "./phrase"
 import { isPatchedEmerald } from "./rom"
+import { formatPlayTime, playClock } from "./save-counter"
 
 const app = document.querySelector<HTMLElement>("#app")!
 const game = document.querySelector<HTMLElement>("#game")!
@@ -15,9 +16,12 @@ const menuToggle = document.querySelector<HTMLButtonElement>("#menu-toggle")!
 
 let rom: Uint8Array | null = null
 let language: Lang = "en"
-let syncState: SyncState = "local"
 let timer = 0
 let draft = suggestPhrase()
+let era = 0
+let holdUpload = false
+let aheadHash = ""
+let tail: Promise<void> = Promise.resolve()
 
 function setStatus(text: string) {
   status.textContent = text
@@ -157,6 +161,24 @@ async function rememberLanguage(next: Lang) {
   })
 }
 
+function enqueue(job: () => Promise<void>) {
+  const run = tail.then(job, job)
+  tail = run.then(
+    () => undefined,
+    () => undefined,
+  )
+  return run
+}
+
+onSaveAdopted(async (bytes) => {
+  if (holdUpload) return
+  const seen = era
+  await enqueue(async () => {
+    if (seen !== era || holdUpload) return
+    await noteLocalSram(bytes, language)
+  })
+})
+
 async function play(event: Event) {
   if (!rom) return
   await rememberLanguage(language)
@@ -168,9 +190,16 @@ async function play(event: Event) {
   closeMenu()
   await refreshPhraseButton()
   setStatus("On this phone")
+  const bootStatus = sessionStorage.getItem("emerald-boot-status")
+  if (bootStatus) {
+    sessionStorage.removeItem("emerald-boot-status")
+    setStatus(bootStatus)
+  }
+  const hadSave = ((await store.sram())?.byteLength ?? 0) >= 64
   const sramBuf = await store.sram()
   try {
     startPrepared(language, sramBuf ? new Uint8Array(sramBuf) : null, event)
+    if (hadSave) void whenSaveReady().then(() => flushSram())
   } catch (cause) {
     missingScreen(cause instanceof Error ? cause.message : "Could not start")
     return
@@ -187,22 +216,137 @@ async function play(event: Event) {
 let lastCloudPush = 0
 const CLOUD_GAP = 120000
 
+async function storedSram() {
+  const stored = await store.sram()
+  if (!stored || stored.byteLength < 64) return null
+  return new Uint8Array(stored)
+}
+
 async function flushSram(force = false) {
-  const bytes = readSram()
-  if (!bytes) return
-  await noteLocalSram(bytes, language)
+  if (holdUpload) return
+  const seen = era
+  const live = readSram()
+  const bytes = live && live.byteLength >= 64 ? live : force ? await storedSram() : null
+  if (!bytes || seen !== era || holdUpload) return
+  await enqueue(async () => {
+    if (seen !== era || holdUpload) return
+    await noteLocalSram(bytes, language)
+  })
+  if (seen !== era || holdUpload) return
   if (!cloudConfigured() || !(await store.phrase())) return
   const meta = await store.meta()
-  if (!meta?.sha256 || meta.base === meta.sha256) return
+  if (!meta?.sha256) return
+  if (!force && meta.base === meta.sha256) return
+  if (!force && meta.sha256 === aheadHash) return
   if (!force && Date.now() - lastCloudPush < CLOUD_GAP) return
   lastCloudPush = Date.now()
   setStatus("Uploading")
   try {
-    syncState = await resolveSync()
+    const saved = await pushSram(bytes, force)
+    if (seen !== era || holdUpload) return
+    if (seen !== era || holdUpload) return
+    await enqueue(async () => {
+      if (seen !== era || holdUpload) return
+      const current = await store.meta()
+      if (current?.sha256 && current.sha256 !== saved.hash) return
+      await markSynced(saved.hash, saved.updatedAt, language)
+    })
+    if (seen !== era || holdUpload) return
+    aheadHash = ""
     setStatus("Synced")
+  } catch (err) {
+    if (seen !== era || holdUpload) return
+    if (err instanceof CloudAheadError) {
+      aheadHash = (await store.meta())?.sha256 ?? ""
+      setStatus("Cloud is ahead")
+      return
+    }
+    setStatus("Upload failed")
+  }
+}
+
+async function paintRestore() {
+  const button = document.querySelector<HTMLButtonElement>("#restore-phone")
+  if (!button) return
+  const backup = await store.sramBackup()
+  button.hidden = !backup || backup.byteLength < 64
+}
+
+function played(bytes: Uint8Array | null) {
+  if (!bytes || bytes.byteLength < 64) return "no save"
+  return formatPlayTime(playClock(bytes))
+}
+
+async function loadCloud() {
+  if (!(await store.phrase())) {
+    setStatus("Set a save phrase first")
+    return
+  }
+  setStatus("Checking cloud save")
+  let cloud: Awaited<ReturnType<typeof pullSram>>
+  try {
+    cloud = await pullSram()
   } catch {
-    syncState = "error"
-    setStatus("Sync failed")
+    setStatus("Load failed")
+    return
+  }
+  if (!cloud) {
+    setStatus("No cloud save")
+    return
+  }
+  const live = readSram()
+  const local = live && live.byteLength >= 64 ? live : await storedSram()
+  const cloudTime = played(cloud.bytes)
+  const phoneTime = played(local)
+  const question = local
+    ? `Cloud save played ${cloudTime}. This phone played ${phoneTime}. Replace the save on this phone with the cloud save?`
+    : `Cloud save played ${cloudTime}. This phone has no save. Load the cloud save?`
+  if (!confirm(question)) {
+    setStatus("On this phone")
+    return
+  }
+  holdUpload = true
+  era += 1
+  setStatus("Loading")
+  try {
+    await enqueue(async () => {
+      const live = readSram()
+      const current = live && live.byteLength >= 64 ? live : await storedSram()
+      if (current) await store.setSramBackup(current)
+      await store.setSram(cloud.bytes)
+      await store.setSramPin(true)
+      await markSynced(cloud.sha256, cloud.updatedAt, language)
+    })
+    aheadHash = ""
+    sessionStorage.setItem("emerald-boot-status", "Loaded cloud save")
+    location.reload()
+  } catch {
+    holdUpload = false
+    setStatus("Load failed")
+  }
+}
+
+async function restorePhone() {
+  const backup = await store.sramBackup()
+  if (!backup || backup.byteLength < 64) {
+    setStatus("No phone backup")
+    return
+  }
+  if (!confirm("Put back the save from before the last cloud load?")) return
+  const bytes = new Uint8Array(backup)
+  holdUpload = true
+  era += 1
+  try {
+    await enqueue(async () => {
+      await noteLocalSram(bytes, language)
+      await store.setSramPin(true)
+    })
+    aheadHash = ""
+    sessionStorage.setItem("emerald-boot-status", "Phone save restored")
+    location.reload()
+  } catch {
+    holdUpload = false
+    setStatus("Restore failed")
   }
 }
 
@@ -215,7 +359,7 @@ function showPhraseModal() {
   modal.innerHTML = `
     <form class="panel" id="phrase-form">
       <h1>Save phrase</h1>
-      <p>Three words you can say. This phone's save is the one that counts, and the phrase uploads it. A phone with no save yet can load those words. Anyone who knows the words can open it.</p>
+      <p>Three words you can say. This phone uploads its save to those words. Load cloud save in the menu copies that file onto this phone. Anyone who knows the words can open it.</p>
       <p class="phrase" id="words"></p>
       <button class="primary" type="submit">Use these words</button>
       <button class="choice" type="button" id="another">Different words</button>
@@ -257,19 +401,13 @@ function showPhraseModal() {
       setStatus("On this phone")
       return
     }
-    setStatus("Uploading")
-    try {
-      syncState = await resolveSync()
-      setStatus("Synced")
-    } catch {
-      syncState = "error"
-      setStatus("Sync failed")
-    }
+    await flushSram(true)
   }
 }
 
 menuToggle.onclick = (event) => {
   event.stopPropagation()
+  void paintRestore()
   setMenuOpen(menu.hidden)
 }
 
@@ -370,6 +508,22 @@ moveGroup.onclick = (event) => {
   applyMove(mode)
 }
 
+document.querySelector<HTMLButtonElement>("#load-cloud")!.onclick = () => {
+  closeMenu()
+  void loadCloud()
+}
+
+document.querySelector<HTMLButtonElement>("#replace-cloud")!.onclick = () => {
+  closeMenu()
+  if (!confirm("Overwrite the cloud save with this phone?")) return
+  void flushSram(true)
+}
+
+document.querySelector<HTMLButtonElement>("#restore-phone")!.onclick = () => {
+  closeMenu()
+  void restorePhone()
+}
+
 document.querySelector<HTMLButtonElement>("#export")!.onclick = async () => {
   closeMenu()
   const bytes = readSram() ?? (await store.sram())
@@ -397,6 +551,7 @@ document.addEventListener("visibilitychange", () => {
 })
 
 window.addEventListener("pagehide", () => {
+  if (holdUpload) return
   const bytes = readSram()
   if (bytes) void noteLocalSram(bytes, language)
 })
@@ -411,17 +566,6 @@ async function start() {
   const phrase = await store.phrase()
   if (phrase) draft = showPhrase(phrase)
   const ready = showLanguage()
-  if (phrase && cloudConfigured()) {
-    void resolveSync()
-      .then((state) => {
-        syncState = state
-        if (!chrome.hidden && state === "synced") setStatus("Synced")
-      })
-      .catch(() => {
-        syncState = "error"
-        if (!chrome.hidden) setStatus("Sync failed")
-      })
-  }
   await ready
 }
 

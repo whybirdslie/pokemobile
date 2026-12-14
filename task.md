@@ -5,7 +5,7 @@ iPhone 15 Pro PWA for Emerald++. The patched ROM stays off Cloudflare. German na
 ## Live
 
 - GitHub: private `whybirdslie/pokemobile` on `main`
-- Pages: https://pokemobile.pages.dev (Direct Upload project `pokemobile`). Live deploy `dafc647a`, service worker `emerald-v23`. A saved language boots straight into the game. A full close can reopen offline after one online open. iPad keeps the on-screen pad, including with a Magic Keyboard. Arrows move, Z is A, X is B, Enter is Start, V is Select, Q is L, E is R.
+- Pages: https://pokemobile.pages.dev (Direct Upload project `pokemobile`). Live deploy `ad26db44`, service worker `emerald-v25`. On open the phone save stays. Load cloud save is in the menu and shows both continue-screen clocks before it writes. A saved language boots straight into the game. A full close can reopen offline after one online open. iPad keeps the on-screen pad, including with a Magic Keyboard. Arrows move, Z is A, X is B, Enter is Start, V is Select, Q is L, E is R.
 - Saves: https://pokemobile-saves.jeffreycheung2000.workers.dev KV `pokemobile-saves` (`571c5632799646fe966680fef26f7a1b`). Supabase is unused
 
 ## Done
@@ -19,11 +19,11 @@ iPhone 15 Pro PWA for Emerald++. The patched ROM stays off Cloudflare. German na
 - Language screen only the first time. After that the saved language boots straight into the game. Sound starts on the first tap. Names in the menu switches language and reloads. The phrase sync does not hold the boot. A full close reopens from the cached app script, emulator, and the ROM already on the phone.
 - IndexedDB for the patched ROM and SRAM. Dev server can read the local `.gba`. Production does not
 - Name patch: 689 species, 804 moves, 285 abilities, 587 items, 17 types. Trainer names stay English
-- SRAM uploads while playing and when the app hides. A playing upload waits at least 2 minutes, and it does not download the cloud file first. Closing the app still uploads immediately. The save on this phone is the master. A restart never replaces it with an older cloud copy. The phrase only fills a phone that has no save yet. Save states stay on the device. The KV free tier is shared by the whole Cloudflare account: 1,000 writes and 100,000 reads a day. The old sync did a read and a write whenever the save bytes changed, as often as every 15 seconds.
+- SRAM uploads while playing and when the app hides. A playing upload waits at least 2 minutes and does not download first. Closing the app still uploads immediately. The phone save is only replaced when Load cloud save is tapped. That button fetches the cloud file and shows both continue-screen clocks, then writes only after confirm, then reloads. Restore phone save puts back the copy from before that load. Replace cloud save uploads this phone even when the worker says the cloud file is further along. The worker rejects an upload whose Emerald save counter is older. On boot the later local file still wins between IndexedDB and the emulator's own save, unless a load pinned the cloud file. Save states stay on the device. The KV free tier is shared by the whole Cloudflare account: 1,000 writes and 100,000 reads a day.
 
 ## Still do in the Supabase dashboard
 
-No account. The game opens on the language screen. Cloud save is a phrase of real words, for example Amber River Lily. This phone's save is uploaded to that phrase. Another phone loads it only when that phone has no save yet. Worker `pokemobile-saves` stores the file in KV namespace `pokemobile-saves`. R2 was not enabled on the account. Supabase is not used.
+No account. The game opens on the language screen. Cloud save is a phrase of real words, for example Amber River Lily. This phone uploads its save to that phrase. Load cloud save in the menu is what copies the phrase onto this phone, and the confirm names the play time first. Worker `pokemobile-saves` stores the file in KV namespace `pokemobile-saves`. R2 was not enabled on the account. Supabase is not used.
 
 ## Working notes
 

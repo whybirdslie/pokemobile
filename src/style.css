@@ -317,7 +317,8 @@ html.move-dpad #stick-zone {
   -webkit-overflow-scrolling: touch;
 }
 
-#menu[hidden] { display: none; }
+#menu[hidden],
+#menu button[hidden] { display: none; }
 
 #chrome #menu button,
 #status {
